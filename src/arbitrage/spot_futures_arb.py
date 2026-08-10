@@ -42,16 +42,20 @@ class SpotFuturesArbitrage:
 
         self._running = False
 
-    async def run(self, symbols: list[str]) -> None:
+    async def run(self, symbols: list[str], stop_event: asyncio.Event | None = None) -> None:
         """Запустить арбитраж для списка символов."""
         self._running = True
         self._logger.info(f"Запуск арбитража для символов: {symbols}")
         self._logger.info(f"Порог входа: {self._threshold}%")
 
-        while self._running:
+        while self._running and (stop_event is None or not stop_event.is_set()):
             try:
                 for symbol in symbols:
+                    if stop_event and stop_event.is_set():
+                        break
                     await self._check_arbitrage_opportunity(symbol)
+                if stop_event and stop_event.is_set():
+                    break
                 await asyncio.sleep(self._check_interval)
             except asyncio.CancelledError:
                 self._logger.info("Арбитраж остановлен")
@@ -208,5 +212,6 @@ class SpotFuturesArbitrage:
 
     async def stop(self) -> None:
         """Остановить арбитраж."""
+        self._logger.info("Остановка арбитража...")
         self._running = False
         await self._exchange.close()

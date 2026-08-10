@@ -1,7 +1,3 @@
-[build-system]
-requires = ["uv>=0.1.0"]
-build-backend = "uv"
-
 [project]
 name = "exchange-spot-futures-arbitrage-robot"
 version = "0.1.0"
@@ -14,11 +10,8 @@ dependencies = [
     "python-dotenv>=1.0.0",
 ]
 
-[project.scripts]
-arbitrage = "src.main:main"
-
-[tool.uv]
-dev-dependencies = [
+[dependency-groups]
+dev = [
     "mypy>=1.0.0",
     "ruff>=0.1.0",
 ]

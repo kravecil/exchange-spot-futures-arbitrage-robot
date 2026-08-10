@@ -72,12 +72,14 @@ async def main() -> int:
         def signal_handler() -> None:
             logger.info("Получен сигнал остановки")
             stop_event.set()
+            # Schedule async stop task
+            loop.create_task(arbitrage.stop())
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, signal_handler)
 
         # Запустить арбитраж
-        await arbitrage.run(config.trading_pairs)
+        await arbitrage.run(config.trading_pairs, stop_event)
 
     except KeyboardInterrupt:
         logger.info("Прервано пользователем")
