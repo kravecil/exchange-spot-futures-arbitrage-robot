@@ -1,0 +1,40 @@
+[build-system]
+requires = ["uv>=0.1.0"]
+build-backend = "uv"
+
+[project]
+name = "exchange-spot-futures-arbitrage-robot"
+version = "0.1.0"
+description = "Биржевой арбитраж между спотом и фьючерсом"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "ccxt>=4.0.0",
+    "pyyaml>=6.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+arbitrage = "src.main:main"
+
+[tool.uv]
+dev-dependencies = [
+    "mypy>=1.0.0",
+    "ruff>=0.1.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = []
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true

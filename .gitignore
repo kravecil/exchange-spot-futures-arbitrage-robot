@@ -216,3 +216,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Config files (contains sensitive data)
+config.yaml
+.env
+
+# Logs directory
+logs/
+
+# Database files
+*.db
+*.sqlite
+arbitrage.db
