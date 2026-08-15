@@ -1,0 +1,31 @@
+# Режим торговли: test (на тестовых деньгах) или live (реальная торговля)
+trading_mode: test
+
+# Биржа по умолчанию (должна поддерживаться ccxt)
+exchange: bybit
+
+# Список торговых пар
+symbols:
+  - BTC/USDT
+  # - ETH/USDT
+
+# Порог для входа в арбитраж (в процентах, например 0.35 = 0.35%)
+spread_threshold_pct: 0.35
+
+# Порог для выхода (закрытия ног), обычно 0 или чуть меньше
+spread_exit_threshold_pct: 0.05
+
+# Объем ордера в долларах на каждую ногу
+order_volume_usd: 100.0
+
+# Ограничение капитала в сутки (в долларах)
+daily_capital_limit_usd: 100.0
+
+# Тайминг проверки спреда (в секундах). 1.0 - оптимально для WS
+check_interval_sec: 1.0
+
+# Настройки Chase ордера (в секундах)
+chase_update_interval_sec: 0.5
+
+# Логирование: console, file, both
+log_output: both
