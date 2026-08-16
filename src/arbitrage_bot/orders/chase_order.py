@@ -56,7 +56,7 @@ class ChaseLimitOrderExecutor:
         fee_total = 0.0
 
         for attempt in range(1, self._cfg.max_reprice_attempts + 1):
-            remaining = total_amount - filled_so_far
+            remaining = await self._round_remaining(symbol, market, total_amount - filled_so_far)
             if remaining <= 0:
                 break
 
@@ -71,7 +71,7 @@ class ChaseLimitOrderExecutor:
                     filled_so_far, weighted_price_sum, fee_total = await self._absorb_fill(
                         order_id, symbol, market, side, filled_so_far, weighted_price_sum, fee_total
                     )
-                    remaining = total_amount - filled_so_far
+                    remaining = await self._round_remaining(symbol, market, total_amount - filled_so_far)
                     if remaining <= 0:
                         break
 
@@ -89,19 +89,20 @@ class ChaseLimitOrderExecutor:
             filled_so_far, weighted_price_sum, fee_total = await self._absorb_fill(
                 order_id, symbol, market, side, filled_so_far, weighted_price_sum, fee_total
             )
-            if filled_so_far >= total_amount - 1e-12:
+            remaining = await self._round_remaining(symbol, market, total_amount - filled_so_far)
+            if remaining <= 0:
                 break
 
-        remaining = total_amount - filled_so_far
-        if remaining > 1e-12:
+        remaining = await self._round_remaining(symbol, market, total_amount - filled_so_far)
+        if remaining > 0:
             if order_id is not None:
                 await self._gateway.cancel_order(order_id, symbol, market)
                 filled_so_far, weighted_price_sum, fee_total = await self._absorb_fill(
                     order_id, symbol, market, side, filled_so_far, weighted_price_sum, fee_total
                 )
-                remaining = total_amount - filled_so_far
+                remaining = await self._round_remaining(symbol, market, total_amount - filled_so_far)
 
-            if remaining > 1e-12 and self._cfg.fallback_to_market:
+            if remaining > 0 and self._cfg.fallback_to_market:
                 logger.warning(
                     f"[chase] {symbol} {side.value}: не набрали объём за "
                     f"{self._cfg.max_reprice_attempts} попыток, добиваем маркет-ордером {remaining:.8f}"
@@ -117,6 +118,20 @@ class ChaseLimitOrderExecutor:
         leg.order_id = order_id
         leg.done = filled_so_far > 0
         return leg
+
+    async def _round_remaining(self, symbol: str, market: MarketType, remaining: float) -> float:
+        """Округляет остаток объёма до шага лота инструмента.
+
+        Из-за накопления погрешности float при суммировании частичных исполнений
+        может остаться микроскопическая "пыль" (меньше минимального шага биржи) —
+        такую пыль нельзя выставить отдельным ордером, поэтому она округляется до 0
+        и нога считается полностью набранной.
+        """
+        if remaining <= 0:
+            return 0.0
+        rounded = await self._gateway.amount_to_precision(symbol, market, remaining)
+        return rounded if rounded > 0 else 0.0
+
 
     async def _absorb_fill(
         self,
