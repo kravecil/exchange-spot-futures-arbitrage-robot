@@ -1,0 +1,39 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+venv/
+
+# Секреты и локальный конфиг — НИКОГДА не коммитить
+.env
+.env.*
+!.env.example
+config.yaml
+!config.yaml.example
+
+# База данных с состоянием позиций
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Логи
+logs/
+*.log
+
+# Инструменты типов/линтеров
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

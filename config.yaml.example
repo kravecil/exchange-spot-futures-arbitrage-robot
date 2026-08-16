@@ -1,0 +1,49 @@
+# Скопируйте этот файл в config.yaml и настройте под себя:
+#   cp config.yaml.example config.yaml
+#
+# config.yaml добавлен в .gitignore — он не попадёт в git.
+# Ключи API сюда НЕ пишутся, они берутся из переменных окружения (см. .env.example).
+
+exchange:
+  name: bybit          # какую биржу использовать (сейчас реализован bybit,
+                        # архитектура позволяет легко добавить другие — см. exchange/base.py)
+  testnet: true         # true = тестовая сеть биржи (реальные ордера на тестовых деньгах)
+
+trading:
+  mode: test             # test | real
+                          # Реальная торговля живыми деньгами включается только когда
+                          # ОДНОВРЕМЕННО trading.mode=real И exchange.testnet=false —
+                          # это намеренная защита от случайного запуска на реальной бирже.
+  pairs:
+    - symbol: BTC/USDT          # человекочитаемое имя (для логов/консоли)
+      spot_symbol: BTCUSDT      # символ на споте, как в API биржи
+      futures_symbol: BTCUSDT   # символ бессрочного фьючерса, как в API биржи
+    # - symbol: ETH/USDT
+    #   spot_symbol: ETHUSDT
+    #   futures_symbol: ETHUSDT
+
+  entry_threshold_pct: 0.35      # порог спреда для входа в арбитраж, %
+  exit_threshold_pct: 0.05       # спред, при котором позиция считается "сошедшейся", %
+  position_size_usd: 100         # размер одной ноги сделки, USD
+  daily_capital_limit_usd: 100   # сколько капитала можно задействовать за сутки (UTC), USD
+  spread_check_interval_sec: 1.0 # как часто пересчитывать спред и проверять условия входа/выхода
+  max_concurrent_positions: 3    # сколько арбитражных позиций можно держать одновременно (по всем парам)
+
+  taker_fee_pct: 0.055           # комиссия тейкера, % (используется для оценки fallback-маркет-ордеров)
+  maker_fee_pct: 0.02            # комиссия мейкера, % (справочно)
+
+  chase_order:
+    max_reprice_attempts: 20     # сколько раз можно переставить лимитный ордер, гоняясь за ценой
+    reprice_interval_sec: 0.5    # пауза между проверкой цены/репрайсом
+    price_offset_ticks: 1        # отступ от лучшей цены в тиках (0 = ровно по лучшему бид/аск)
+    fill_timeout_sec: 30.0       # общий таймаут на исполнение одной ноги (справочно)
+    fallback_to_market: true     # если не исполнились за max_reprice_attempts — добить маркетом
+                                  # (рекомендуется true: в арбитраже критично не оставить ногу "голой")
+
+logging:
+  mode: both              # console | file | both
+  level: INFO              # DEBUG | INFO | WARNING | ERROR
+  file_path: logs/arbitrage.log
+
+database:
+  path: arbitrage.db
