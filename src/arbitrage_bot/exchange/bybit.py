@@ -218,7 +218,10 @@ class BybitGateway(ExchangeGateway):
         self, order_id: str, symbol: str, market: MarketType
     ) -> OrderFill:
         unified = self._unified_symbol(symbol, market)
-        order = await self._rest.fetch_order(order_id, unified)
+        # ccxt требует явного подтверждения, что мы осознаём ограничение Bybit:
+        # fetchOrder ищет только среди последних 500 ордеров аккаунта по инструменту.
+        # Для chase-ордеров это не проблема — мы всегда запрашиваем свежесозданный ордер.
+        order = await self._rest.fetch_order(order_id, unified, params={"acknowledged": True})
         return await self._order_to_fill(unified, order)
 
     async def _order_to_fill(self, unified_symbol: str, order: dict) -> OrderFill:
