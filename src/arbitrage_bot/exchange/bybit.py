@@ -45,6 +45,14 @@ class BybitGateway(ExchangeGateway):
                 "apiKey": api_key,
                 "secret": api_secret,
                 "enableRateLimit": True,
+                "options": {
+                    # Bybit подписывает запрос вместе с timestamp; если системные часы
+                    # рассинхронизированы с сервером биржи хотя бы на пару секунд —
+                    # получаем retCode 10004 "error sign". adjustForTimeDifference
+                    # заставляет ccxt подтягивать серверное время и компенсировать дрейф.
+                    "adjustForTimeDifference": True,
+                    "recvWindow": 10000,
+                },
             }
         )
         if testnet:
@@ -62,6 +70,7 @@ class BybitGateway(ExchangeGateway):
     # ------------------------------------------------------------- lifecycle
 
     async def connect(self) -> None:
+        await self._rest.load_time_difference()  # синхронизируем локальные часы с сервером Bybit
         await self._rest.load_markets()
         logger.info(f"[bybit] REST подключен, режим: {'testnet' if self._testnet else 'mainnet'}")
 

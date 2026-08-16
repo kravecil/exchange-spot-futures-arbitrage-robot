@@ -103,7 +103,9 @@ def _load_api_credentials(exchange_name: str, testnet: bool) -> tuple[str, str]:
     else:
         key = os.getenv(f"{prefix}_API_KEY", "")
         secret = os.getenv(f"{prefix}_API_SECRET", "")
-    return key, secret
+    # Частая причина "invalid signature" у бирж — случайно скопированные пробелы,
+    # переводы строк или обрамляющие кавычки в .env. Подчищаем на всякий случай.
+    return key.strip().strip('"').strip("'"), secret.strip().strip('"').strip("'")
 
 
 def load_config(path: str | Path = "config.yaml", env_path: str | Path = ".env") -> AppConfig:

@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import signal
 
+import ccxt
+
 from arbitrage_bot import console_ui
 from arbitrage_bot.config import AppConfig, load_config
 from arbitrage_bot.db import Database
@@ -37,7 +39,20 @@ async def run(cfg: AppConfig) -> None:
     db = Database(cfg.database.path)
     gateway: ExchangeGateway = get_exchange_gateway(cfg)
 
-    await gateway.connect()
+    try:
+        await gateway.connect()
+    except ccxt.AuthenticationError as exc:
+        console_ui.print_error(
+            "Bybit отклонил ключи API (ошибка подписи/аутентификации).\n"
+            "Частые причины:\n"
+            "  1) Ключи сгенерированы не в том окружении: для exchange.testnet=true нужны ключи "
+            "с https://testnet.bybit.com, а не с основного сайта bybit.com, и наоборот.\n"
+            "  2) В .env лишние пробелы/кавычки/перенос строки вокруг значения ключа.\n"
+            "  3) Системные часы сильно разъехались с сервером Bybit (проверьте: timedatectl / ntp).\n"
+            "  4) У ключа нет прав на торговлю (Trade) в настройках API на Bybit.\n"
+            f"Исходная ошибка: {exc}"
+        )
+        return
     try:
         monitor = SpreadMonitor(gateway, cfg.trading.pairs, cfg.trading.spread_check_interval_sec)
         await monitor.start_feeds()
