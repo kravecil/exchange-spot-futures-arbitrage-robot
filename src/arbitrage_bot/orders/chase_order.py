@@ -69,7 +69,7 @@ class ChaseLimitOrderExecutor:
                 if order_id is not None:
                     await self._gateway.cancel_order(order_id, symbol, market)
                     filled_so_far, weighted_price_sum, fee_total = await self._absorb_fill(
-                        order_id, symbol, market, filled_so_far, weighted_price_sum, fee_total
+                        order_id, symbol, market, side, filled_so_far, weighted_price_sum, fee_total
                     )
                     remaining = total_amount - filled_so_far
                     if remaining <= 0:
@@ -87,7 +87,7 @@ class ChaseLimitOrderExecutor:
             await asyncio.sleep(self._cfg.reprice_interval_sec)
 
             filled_so_far, weighted_price_sum, fee_total = await self._absorb_fill(
-                order_id, symbol, market, filled_so_far, weighted_price_sum, fee_total
+                order_id, symbol, market, side, filled_so_far, weighted_price_sum, fee_total
             )
             if filled_so_far >= total_amount - 1e-12:
                 break
@@ -97,7 +97,7 @@ class ChaseLimitOrderExecutor:
             if order_id is not None:
                 await self._gateway.cancel_order(order_id, symbol, market)
                 filled_so_far, weighted_price_sum, fee_total = await self._absorb_fill(
-                    order_id, symbol, market, filled_so_far, weighted_price_sum, fee_total
+                    order_id, symbol, market, side, filled_so_far, weighted_price_sum, fee_total
                 )
                 remaining = total_amount - filled_so_far
 
@@ -123,12 +123,13 @@ class ChaseLimitOrderExecutor:
         order_id: str,
         symbol: str,
         market: MarketType,
+        side: LegSide,
         filled_so_far: float,
         weighted_price_sum: float,
         fee_total: float,
     ) -> tuple[float, float, float]:
         """Подтягивает актуальный статус ордера и учитывает новый (дельта) объём исполнения."""
-        fill = await self._gateway.fetch_order_status(order_id, symbol, market)
+        fill = await self._gateway.fetch_order_status(order_id, symbol, market, side)
         new_amount = fill.amount - filled_so_far
         if new_amount > 0:
             weighted_price_sum += new_amount * fill.price

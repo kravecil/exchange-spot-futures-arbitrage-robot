@@ -207,7 +207,7 @@ class BybitGateway(ExchangeGateway):
     ) -> OrderFill:
         unified = self._unified_symbol(symbol, market)
         order = await self._rest.create_order(unified, "market", side.value, amount)
-        return await self._order_to_fill(unified, order)
+        return await self._order_to_fill(unified, order, side)
 
     async def cancel_order(self, order_id: str, symbol: str, market: MarketType) -> None:
         unified = self._unified_symbol(symbol, market)
@@ -215,25 +215,27 @@ class BybitGateway(ExchangeGateway):
             await self._rest.cancel_order(order_id, unified)
 
     async def fetch_order_status(
-        self, order_id: str, symbol: str, market: MarketType
+        self, order_id: str, symbol: str, market: MarketType, side: LegSide
     ) -> OrderFill:
         unified = self._unified_symbol(symbol, market)
         # ccxt требует явного подтверждения, что мы осознаём ограничение Bybit:
         # fetchOrder ищет только среди последних 500 ордеров аккаунта по инструменту.
         # Для chase-ордеров это не проблема — мы всегда запрашиваем свежесозданный ордер.
         order = await self._rest.fetch_order(order_id, unified, params={"acknowledged": True})
-        return await self._order_to_fill(unified, order)
+        return await self._order_to_fill(unified, order, side)
 
-    async def _order_to_fill(self, unified_symbol: str, order: dict) -> OrderFill:
+    async def _order_to_fill(self, unified_symbol: str, order: dict, side: LegSide) -> OrderFill:
         filled = float(order.get("filled") or 0.0)
         avg_price = float(order.get("average") or order.get("price") or 0.0)
         fee = order.get("fee") or {}
         fee_cost = float(fee.get("cost") or 0.0)
         fee_currency = str(fee.get("currency") or "")
+        # order["side"] от Bybit через ccxt не всегда заполнен (особенно у market-ордеров
+        # сразу после исполнения) — используем сторону, которую сами запрашивали.
         return OrderFill(
             order_id=str(order["id"]),
             symbol=unified_symbol,
-            side=LegSide(order["side"]),
+            side=LegSide(order["side"]) if order.get("side") else side,
             price=avg_price,
             amount=filled,
             fee=fee_cost,

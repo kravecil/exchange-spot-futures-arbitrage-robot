@@ -60,9 +60,13 @@ class ExchangeGateway(ABC):
 
     @abstractmethod
     async def fetch_order_status(
-        self, order_id: str, symbol: str, market: MarketType
+        self, order_id: str, symbol: str, market: MarketType, side: LegSide
     ) -> OrderFill:
-        """Текущее состояние ордера: заполненный объём, средняя цена, комиссия."""
+        """Текущее состояние ордера: заполненный объём, средняя цена, комиссия.
+
+        side передаётся явно (а не берётся из ответа биржи), т.к. некоторые биржи
+        (в т.ч. Bybit) не всегда возвращают поле side в ответе на market/limit ордер.
+        """
 
     @abstractmethod
     async def price_to_precision(self, symbol: str, market: MarketType, price: float) -> float:
