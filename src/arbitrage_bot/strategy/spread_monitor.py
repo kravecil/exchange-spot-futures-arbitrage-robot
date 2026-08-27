@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable
 from arbitrage_bot.config import TradingPairConfig
 from arbitrage_bot.exchange.base import ExchangeGateway
 from arbitrage_bot.logger import get_logger
-from arbitrage_bot.models import LegSide, MarketType, SpreadSnapshot, Ticker
+from arbitrage_bot.models import MarketType, SpreadSnapshot, Ticker
 
 logger = get_logger("strategy.spread_monitor")
 
@@ -52,13 +52,11 @@ class SpreadMonitor:
         if spot is None or futures is None:
             return None
         spread_pct = (futures.mid - spot.mid) / spot.mid * 100
-        direction = LegSide.BUY if spread_pct > 0 else LegSide.SELL
         return SpreadSnapshot(
             pair_name=pair.symbol,
             spot=spot,
             futures=futures,
             spread_pct=spread_pct,
-            direction=direction,
         )
 
     async def run(self, on_snapshot: SpreadCallback) -> None:

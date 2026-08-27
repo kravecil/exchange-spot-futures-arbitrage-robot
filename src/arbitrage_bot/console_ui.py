@@ -27,7 +27,7 @@ def print_banner(cfg: AppConfig) -> None:
         f"[bold]Лимит капитала/сутки:[/bold] ${cfg.trading.daily_capital_limit_usd:.2f}\n"
         f"[bold]Проверка спреда:[/bold] каждые {cfg.trading.spread_check_interval_sec}с"
     )
-    console.print(Panel(body, title="⚡ Биржевой арбитраж: спот / фьючерс", border_style="cyan"))
+    console.print(Panel(body, title="⚡ Биржевой арбитраж: спот → фьючерс", border_style="cyan"))
 
 
 def print_spread_table(snapshots: list[SpreadSnapshot], entry_threshold_pct: float) -> None:
@@ -41,7 +41,7 @@ def print_spread_table(snapshots: list[SpreadSnapshot], entry_threshold_pct: flo
     for s in snapshots:
         signal = "—"
         style = "white"
-        if abs(s.spread_pct) >= entry_threshold_pct:
+        if s.spread_pct >= entry_threshold_pct:  # вход только при положительном спреде
             signal = "🔥 ВХОД"
             style = "bold green"
         table.add_row(

@@ -15,7 +15,7 @@ class TradingMode(str, Enum):
 
 
 class LegSide(str, Enum):
-    """Сторона сделки: покупка на споте или продажа фьючерса (и наоборот при развороте)."""
+    """Сторона сделки на любом рынке (спот/фьючерс): покупка или продажа."""
 
     BUY = "buy"
     SELL = "sell"
@@ -56,8 +56,9 @@ class SpreadSnapshot:
     pair_name: str
     spot: Ticker
     futures: Ticker
-    spread_pct: float          # (futures.mid - spot.mid) / spot.mid * 100, со знаком
-    direction: LegSide         # BUY = покупаем спот/продаём фьючерс (фьючерс дороже)
+    spread_pct: float          # (futures.mid - spot.mid) / spot.mid * 100, со знаком;
+                               # вход в позицию только при положительном спреде
+                               # (однонаправленная стратегия спот -> фьючерс)
 
 
 @dataclass(slots=True)
