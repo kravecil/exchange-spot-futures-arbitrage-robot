@@ -34,20 +34,51 @@ class ChaseLimitOrderExecutor:
         return max(price, ticker.bid + tick) if tick > 0 else max(price, ticker.bid)
 
     async def execute(
-        self, symbol: str, market: MarketType, side: LegSide, amount_usd: float
+        self,
+        symbol: str,
+        market: MarketType,
+        side: LegSide,
+        amount_base: float,
+        ref_price: float | None = None,
+        reduce_only: bool = False,
     ) -> Leg:
-        """Набирает объём на amount_usd долларов через серию chase-репрайсов лимитного ордера."""
+        """Набирает ЗАРАНЕЕ СОГЛАСОВАННЫЙ объём `amount_base` (в базовом активе) chase-серией ордеров.
+
+        Объём передаётся уже согласованным между ногами (см. strategy/sizing.py): нога
+        больше никогда не считает «сколько монет влезет в N долларов» сама — именно это
+        ранее и расходило спот и фьючерс по количеству, оставляя часть позиции голой.
+        ref_price нужен только чтобы показать сумму ноги в логах/статистике.
+        """
         ticker = self._gateway.get_last_ticker(symbol, market)
         if ticker is None:
             raise RuntimeError(
                 f"Нет данных стакана для {symbol} ({market.value}) — подписка WS ещё не получила снапшот"
             )
 
-        ref_price = ticker.ask if side == LegSide.BUY else ticker.bid
-        total_amount = await self._gateway.amount_to_precision(symbol, market, amount_usd / ref_price)
+        price_ref = ref_price if ref_price and ref_price > 0 else (
+            ticker.ask if side == LegSide.BUY else ticker.bid
+        )
+        total_amount = await self._gateway.floor_amount(symbol, market, amount_base)
+        if total_amount <= 0:
+            limits = await self._gateway.order_size_limits(symbol, market)
+            raise RuntimeError(
+                f"{symbol} ({market.value}): объём {amount_base:.8f} меньше шага лота "
+                f"{limits.step:g} — нога не может быть выставлена"
+            )
+        if total_amount < amount_base:
+            logger.warning(
+                f"[chase] {symbol} ({market.value}): объём {amount_base:.8f} приведён к шагу лота "
+                f"→ {total_amount:.8f} (ноги разойдутся, если на втором рынке шаг другой)"
+            )
         tick = await self._gateway.tick_size(symbol, market)
 
-        leg = Leg(market=market, symbol=symbol, side=side, target_usd=amount_usd)
+        leg = Leg(
+            market=market,
+            symbol=symbol,
+            side=side,
+            target_usd=total_amount * price_ref,
+            target_amount=total_amount,
+        )
 
         order_id: str | None = None
         current_price: float | None = None
@@ -76,7 +107,7 @@ class ChaseLimitOrderExecutor:
                         break
 
                 order_id = await self._gateway.create_limit_order(
-                    symbol, market, side, remaining, desired_price
+                    symbol, market, side, remaining, desired_price, reduce_only=reduce_only
                 )
                 current_price = desired_price
                 logger.debug(
@@ -107,7 +138,9 @@ class ChaseLimitOrderExecutor:
                     f"[chase] {symbol} {side.value}: не набрали объём за "
                     f"{self._cfg.max_reprice_attempts} попыток, добиваем маркет-ордером {remaining:.8f}"
                 )
-                market_fill = await self._gateway.create_market_order(symbol, market, side, remaining)
+                market_fill = await self._gateway.create_market_order(
+                    symbol, market, side, remaining, reduce_only=reduce_only
+                )
                 weighted_price_sum += market_fill.amount * market_fill.price
                 fee_total += market_fill.fee
                 filled_so_far += market_fill.amount

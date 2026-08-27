@@ -9,7 +9,13 @@ from rich.panel import Panel
 from rich.table import Table
 
 from arbitrage_bot.config import AppConfig
-from arbitrage_bot.models import ArbitragePosition, SessionStats, SpreadSnapshot
+from arbitrage_bot.models import (
+    ArbitragePosition,
+    FuturesSettings,
+    PairSizingCheck,
+    SessionStats,
+    SpreadSnapshot,
+)
 from arbitrage_bot.strategy.reconciliation import ReconciliationReport
 
 console = Console()
@@ -23,6 +29,12 @@ def print_banner(cfg: AppConfig) -> None:
         if cfg.trading.reconcile_on_start
         else "только память процесса (сверка с биржей отключена)"
     )
+    legs_policy = (
+        "объём ног равный (подбор под шаг лота обоих рынков)"
+        if cfg.trading.enforce_equal_leg_volume
+        else "[red]ОБЪЁМ НОГ НЕ СОГЛАСУЕТСЯ (trading.enforce_equal_leg_volume=false)[/]"
+    )
+    leverage = f"{cfg.trading.futures.leverage:g}x" if cfg.trading.futures.leverage else "биржевое"
     body = (
         f"[bold]Биржа:[/bold] {cfg.exchange.name} ({'testnet' if cfg.exchange.testnet else 'mainnet'})\n"
         f"[bold]Режим:[/bold] {mode}\n"
@@ -31,6 +43,7 @@ def print_banner(cfg: AppConfig) -> None:
         f"[bold]Порог выхода:[/bold] {cfg.trading.exit_threshold_pct:.2f}%\n"
         f"[bold]Размер позиции:[/bold] ${cfg.trading.position_size_usd:.2f}  "
         f"[bold]Лимит капитала/сутки:[/bold] ${cfg.trading.daily_capital_limit_usd:.2f}\n"
+        f"[bold]Плечо фьючерса:[/bold] {leverage}  [bold]Ноги:[/bold] {legs_policy}\n"
         f"[bold]Проверка спреда:[/bold] каждые {cfg.trading.spread_check_interval_sec}с\n"
         f"[bold]Состояние:[/bold] {state_source}"
     )
@@ -62,12 +75,19 @@ def print_spread_table(snapshots: list[SpreadSnapshot], entry_threshold_pct: flo
 
 
 def print_position_opened(pos: ArbitragePosition) -> None:
+    body = (
+        f"[bold]{pos.pair_name}[/bold]\n"
+        f"Спот {pos.spot_leg.side.value.upper()}: {pos.spot_leg.filled_amount:.8f} "
+        f"@ {pos.spot_leg.avg_price:.4f} (~${pos.spot_leg.filled_amount * pos.spot_leg.avg_price:.2f})\n"
+        f"Фьючерс {pos.futures_leg.side.value.upper()}: {pos.futures_leg.filled_amount:.8f} "
+        f"@ {pos.futures_leg.avg_price:.4f} (~${pos.futures_leg.filled_amount * pos.futures_leg.avg_price:.2f})\n"
+        f"Единый объём ног: {pos.planned_qty or pos.spot_leg.filled_amount:.8f}"
+    )
+    if pos.leg_divergence > 0:
+        body += f"\n[yellow]расхождение объёмов ног: {pos.leg_divergence:.8f}[/yellow]"
     console.print(
         Panel(
-            f"[bold]{pos.pair_name}[/bold]\n"
-            f"Спот {pos.spot_leg.side.value.upper()}: {pos.spot_leg.filled_amount:.6f} @ {pos.spot_leg.avg_price:.4f}\n"
-            f"Фьючерс {pos.futures_leg.side.value.upper()}: {pos.futures_leg.filled_amount:.6f} @ {pos.futures_leg.avg_price:.4f}\n"
-            f"Спред входа: {pos.entry_spread_pct:+.3f}%",
+            body + f"\nСпред входа: {pos.entry_spread_pct:+.3f}%",
             title="✅ Позиция открыта",
             border_style="green",
         )
@@ -106,6 +126,92 @@ def print_blocked_pair(pair_name: str, reason: str) -> None:
         "   [dim]устраните расхождение на бирже вручную и перезапустите бота "
         "(или выключите trading.block_unhedged_legs)[/dim]"
     )
+
+
+def print_futures_settings(cfg: AppConfig, settings: dict[str, FuturesSettings]) -> None:
+    """Плечо/маржа фьючерсов: заданное в конфиге и то, что биржа подтвердила своим ответом."""
+    futures_cfg = cfg.trading.futures
+    if not settings:
+        console.print(
+            "[yellow]Биржа не вернула настройки фьючерсов (плечо/маржа) — проверьте их в "
+            "интерфейсе биржи: от них зависит, какая маржа нужна фьючерсной ноге[/yellow]"
+        )
+        return
+    table = Table(title="Фьючерсная нога: настройки аккаунта (после применения конфига)", show_lines=False)
+    table.add_column("Символ")
+    table.add_column("Плечо", justify="right")
+    table.add_column("Запрошено", justify="right")
+    table.add_column("Маржа", justify="right")
+    table.add_column("Позиции", justify="right")
+    table.add_column("Замечания")
+    for symbol, s in settings.items():
+        requested = f"{futures_cfg.leverage:g}x" if futures_cfg.leverage else "не менять"
+        notes = "; ".join(s.notes) or ""
+        table.add_row(
+            symbol,
+            f"[bold]{s.leverage:g}x[/]" if s.leverage else "[dim]неизвестно[/]",
+            requested,
+            s.margin_mode or "?",
+            s.position_mode or "?",
+            f"[yellow]{notes}[/]" if notes else "",
+        )
+    console.print(table)
+    if any(s.notes for s in settings.values()):
+        console.print(
+            "[dim]плечо нельзя менять, пока по символу есть открытая позиция/ордера — бот "
+            "продолжает работать с фактическим плечом биржи и учитывает его в проверке маржи[/dim]"
+        )
+
+
+def print_sizing_checks(checks: list[PairSizingCheck]) -> None:
+    """Какой ОБЩИЙ объём встанет на споте и фьючерсе при текущем position_size_usd."""
+    table = Table(
+        title="Проверка объёма ног по лимитам биржи (spot lot step vs futures lot step)",
+        show_lines=False,
+    )
+    table.add_column("Пара")
+    table.add_column("Запрошено", justify="right")
+    table.add_column("Единый объём", justify="right")
+    table.add_column("Спот", justify="right")
+    table.add_column("Фьючерс", justify="right")
+    table.add_column("Шаг лота (спот / фьючерс)", justify="right")
+    table.add_column("Вердикт")
+    problems: list[str] = []
+    for check in checks:
+        plan = check.plan
+        if plan is None:
+            table.add_row(check.pair_name, "-", "-", "-", "-", "-", f"[yellow]{check.message}[/]")
+            continue
+        verdict = (
+            "[green]ноги равны[/]"
+            if check.ok and plan.divergence == 0
+            else "[red]объём не согласуется[/]"
+        )
+        table.add_row(
+            check.pair_name,
+            f"${plan.requested_usd:.2f}",
+            f"{plan.qty:.8f}",
+            f"${plan.spot_notional_usd:.2f}",
+            f"${plan.futures_notional_usd:.2f}",
+            f"{plan.spot.limits.step:g} / {plan.futures.limits.step:g}",
+            verdict,
+        )
+        if not check.ok:
+            problems.append(
+                f"{check.pair_name}: {plan.reason or 'объём меньше кванта лота'} — "
+                f"минимальный trading.position_size_usd = ${plan.min_required_usd:.2f}"
+            )
+        elif plan.spot_notional_usd < plan.requested_usd * 0.98:
+            problems.append(
+                f"{check.pair_name}: из-за шага лота фьючерса реальная сделка "
+                f"${min(plan.spot_notional_usd, plan.futures_notional_usd):.2f} вместо "
+                f"${plan.requested_usd:.2f} (ноги при этом равны). Хотите ровно ${plan.requested_usd:.0f} — "
+                f"ставьте position_size_usd кратным {plan.step:g} × цене ≈ "
+                f"${plan.step * (plan.spot.ref_price or plan.futures.ref_price):.2f}"
+            )
+    console.print(table)
+    for problem in problems:
+        console.print(f"[yellow]⚠ {problem}[/yellow]")
 
 
 def print_reconciliation(report: ReconciliationReport) -> None:
@@ -183,6 +289,11 @@ def print_session_stats(stats: SessionStats) -> None:
         ),
         f"[{style}]Суммарный PnL: ${pnl_total:+.4f} | в среднем на сделку: ${avg_pnl:+.4f}[/]",
     ]
+    if stats.size_skips:
+        lines.append(
+            f"[yellow]Входов отменено из-за лимитов объёма/нехватки маржи:[/yellow] "
+            f"[yellow]{stats.size_skips}[/yellow]"
+        )
     for day, used in sorted(stats.daily_usage_usd.items()):
         lines.append(f"[bold]Капитал за {day} (UTC):[/bold] ${used:.2f}")
     for pair_name, reason in stats.blocked_pairs.items():
@@ -214,14 +325,16 @@ def print_session_stats(stats: SessionStats) -> None:
     if stats.open_positions:
         table = Table(title="Осталось открытым (бот ничего не хранит — при следующем старте найдёт на бирже)")
         table.add_column("Пара")
-        table.add_column("Спот", justify="right")
-        table.add_column("Фьючерс", justify="right")
+        table.add_column("Спот (объём @ цена)", justify="right")
+        table.add_column("Фьючерс (объём @ цена)", justify="right")
+        table.add_column("Расхождение ног", justify="right")
         table.add_column("Спред входа", justify="right")
         for pos in stats.open_positions:
             table.add_row(
                 pos.pair_name,
-                f"{pos.spot_leg.filled_amount:.6f} @ {pos.spot_leg.avg_price:.4f}",
-                f"{pos.futures_leg.filled_amount:.6f} @ {pos.futures_leg.avg_price:.4f}",
+                f"{pos.spot_leg.filled_amount:.8f} @ {pos.spot_leg.avg_price:.4f}",
+                f"{pos.futures_leg.filled_amount:.8f} @ {pos.futures_leg.avg_price:.4f}",
+                f"{pos.leg_divergence:.8f}" if pos.leg_divergence else "0 (хедж полный)",
                 f"{pos.entry_spread_pct:+.3f}%",
             )
         console.print(table)

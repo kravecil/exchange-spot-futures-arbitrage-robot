@@ -61,6 +61,131 @@ class SpreadSnapshot:
                                # (однонаправленная стратегия спот -> фьючерс)
 
 
+@dataclass(slots=True, frozen=True)
+class OrderSizeLimits:
+    """Лимиты объёма ордера по конкретному инструменту.
+
+    Все объёмы — в БАЗОВОЙ валюте (BTC, ETH, ...), а не в контрактах и не в USD:
+    ccxt унифицирует Bybit V5 именно так (contractSize == 1 для линейных перпетуалов).
+    Шаг (`step`) — главная причина рассогласования ног: у спота он микроскопический
+    (0.000001 BTC), а у бессрочного фьючерса грубый (0.001 BTC), поэтому объём,
+    округленный независимо на каждом рынке, даёт разные ноги. См. strategy/sizing.py.
+    """
+
+    symbol: str
+    market: MarketType
+    step: float                 # квант изменения объёма (qtyStep / lotSize), 0.0 = неизвестен
+    min_amount: float           # минимальный объём ордера
+    max_amount: float           # 0.0 = не ограничено
+    min_notional_usd: float     # 0.0 = биржа не задаёт минимальную сумму
+
+    def floor(self, amount: float) -> float:
+        """Объём, округлённый вниз до кванта (0.0, если меньше одного кванта)."""
+        # импорт внутри метода: sizing.py сам работает с этим модулем (OrderSizeLimits)
+        from arbitrage_bot.strategy.sizing import floor_to_step
+
+        return floor_to_step(amount, self.step)
+
+    def representable(self, amount: float) -> bool:
+        """Можно ли выставить ровно такой объём на этом рынке (без потери хвоста)."""
+        from arbitrage_bot.strategy.sizing import is_representable
+
+        return is_representable(amount, self.step)
+
+
+@dataclass(slots=True)
+class FuturesSettings:
+    """Настройки фьючерсного инструмента, которые бот применяет при старте.
+
+    Плечо и режим маржи — то, что биржа «додумывает» сама, если бот ничего не задал:
+    именно отсюда берётся ощущение «фьючерс как будто с 10-м плечом». Бот читает
+    фактические значения с биржи и (по configure) выставляет заданные в конфиге.
+    """
+
+    symbol: str
+    leverage: float | None = None
+    margin_mode: str | None = None      # isolated | cross | portfolio | None = неизвестно
+    position_mode: str | None = None    # one_way | hedge | None = неизвестно
+    usable_collateral_usd: float | None = None  # свободный USDT под маржу
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class LegPlan:
+    """План по одной ноге: каким объёмом и примерно на какую сумму она встанет."""
+
+    symbol: str
+    market: MarketType
+    limits: OrderSizeLimits
+    ref_price: float
+    qty: float
+
+    @property
+    def notional_usd(self) -> float:
+        return self.qty * self.ref_price
+
+
+@dataclass(slots=True)
+class SizePlan:
+    """Итог согласования объёма двух ног. `feasible=False` — входить нельзя, см. `reason`."""
+
+    requested_usd: float
+    spot: LegPlan
+    futures: LegPlan
+    feasible: bool = True
+    reason: str = ""
+    #: Минимальный `position_size_usd`, при котором обе ноги проходят лимиты биржи.
+    min_required_usd: float = 0.0
+
+    @property
+    def qty(self) -> float:
+        """Единый объём в базовой валюте (то, что держит позицию дельта-нейтральной)."""
+        return min(self.spot.qty, self.futures.qty)
+
+    @property
+    def divergence(self) -> float:
+        """Разница объёмов ног (в идеале 0.0) в базовой валюте."""
+        return abs(self.spot.qty - self.futures.qty)
+
+    @property
+    def spot_notional_usd(self) -> float:
+        return self.spot.notional_usd
+
+    @property
+    def futures_notional_usd(self) -> float:
+        return self.futures.notional_usd
+
+    @property
+    def effective_usd(self) -> float:
+        """Фактическая сумма сделки (меньшая из двух ног) — для суточного лимита."""
+        return min(self.spot.notional_usd, self.futures.notional_usd)
+
+    @property
+    def step(self) -> float:
+        return max(self.spot.limits.step, self.futures.limits.step)
+
+    def summary(self) -> str:
+        return (
+            f"объём {self.qty:.8f} (шаг {self.step:g}): "
+            f"спот {self.spot.qty:.8f} ~${self.spot.notional_usd:.2f} @ {self.spot.ref_price:.4f}, "
+            f"фьючерс {self.futures.qty:.8f} ~${self.futures.notional_usd:.2f} @ {self.futures.ref_price:.4f}"
+        )
+
+
+@dataclass(slots=True)
+class PairSizingCheck:
+    """Результат стартовой проверки «задумка в USD vs возможные объёмы» по одной паре."""
+
+    pair_name: str
+    plan: SizePlan | None
+    futures: FuturesSettings | None = None
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.plan is not None and self.plan.feasible and self.plan.spot.qty > 0
+
+
 @dataclass(slots=True)
 class OrderFill:
     """Результат исполнения (полного или частичного) одной ноги."""
@@ -87,6 +212,8 @@ class Leg:
     fee_paid_usd: float = 0.0
     order_id: str | None = None
     done: bool = False
+    target_amount: float = 0.0   # запланированный объём в базовой валюте; задаётся
+                                 # ОДИНАКОВЫМ для обеих ног — см. strategy/sizing.py
 
 
 @dataclass(slots=True)
@@ -148,6 +275,8 @@ class ArbitragePosition:
     exit_spread_pct: float | None = None
     pnl_usd: float | None = None
     recovered: bool = False   # позиция подхвачена с биржи при запуске, а не открыта этим запуском
+    planned_qty: float = 0.0  # единый объём обеих ног в базовой валюте, который запрашивался
+    leg_divergence: float = 0.0  # |спот_объём - фьючерс_объём| по факту исполнений, базовая валюта
 
 
 @dataclass(slots=True)
@@ -162,4 +291,5 @@ class SessionStats:
     blocked_pairs: dict[str, str]          # pair_name -> причина блокировки
     daily_usage_usd: dict[str, float]       # YYYY-MM-DD (UTC) -> задействовано капитала
     trading_ticks: int = 0                  # сколько раз пересчитывали спред
+    size_skips: int = 0                     # входов отменено из-за несовместимости объёма с лимитами биржи
 

@@ -46,6 +46,46 @@ class ExchangeConfig(BaseModel):
     testnet: bool = Field(True, description="Использовать тестовую сеть биржи")
 
 
+class FuturesConfig(BaseModel):
+    """Настройки фьючерсной ноги. Без них плечо выбирает сама биржа (у Bybit — 10x)."""
+
+    leverage: float | None = Field(
+        10.0,
+        gt=0,
+        description="Плечо по фьючерсным символам, применяемое при старте. "
+        "null (или 0) = не трогать настройку аккаунта биржи, только считать её и показать",
+    )
+    margin_mode: Literal["keep", "isolated", "cross"] = Field(
+        "keep",
+        description="Режим маржи: isolated / cross, либо keep — оставить как на бирже. "
+        "Внимание: на unified-аккаунте Bybit это переключает режим ВСЕГО аккаунта",
+    )
+    position_mode: Literal["keep", "one_way", "hedge"] = Field(
+        "keep",
+        description="Режим позиций: one_way (хеджирование одной позицией — то, что торгует "
+        "робот) / hedge / keep — не трогать. Сменить можно только когда нет открытых позиций",
+    )
+    apply_on_start: bool = Field(
+        True, description="Применять leverage/margin_mode/position_mode к символам пар при запуске"
+    )
+    check_margin: bool = Field(
+        True,
+        description="Перед входом проверять, что свободного USDT хватает на маржу фьючерсной "
+        "ноги (стоимость позиции / плечо + запас). Снимает риск «спот куплен, шорт не встал»",
+    )
+    margin_buffer_pct: float = Field(
+        2.0, ge=0, description="Запас к расчётной марже в % (на комиссию и движение цены)"
+    )
+
+    @field_validator("leverage", mode="before")
+    @classmethod
+    def _zero_means_keep(cls, value: object) -> object:
+        """0 / "" / null в yaml — «не менять плечо биржи», а не «плечо равно нулю»."""
+        if value in (0, 0.0, "", None):
+            return None
+        return value
+
+
 class TradingConfig(BaseModel):
     mode: TradingMode = TradingMode.TEST
     pairs: list[TradingPairConfig] = Field(default_factory=list)
@@ -58,6 +98,22 @@ class TradingConfig(BaseModel):
     taker_fee_pct: float = Field(0.055, ge=0, description="Комиссия тейкера в % (для фолбэк маркет-ордеров)")
     maker_fee_pct: float = Field(0.02, ge=0, description="Комиссия мейкера в % (для лимитных ордеров)")
     chase_order: ChaseOrderConfig = Field(default_factory=ChaseOrderConfig)
+
+    # --- симметрия ног: главная причина «разных объёмов на споте и фьючерсе» ---
+    enforce_equal_leg_volume: bool = Field(
+        True,
+        description="Одна и та же величина базового актива на обеих ногах: объём подбирается "
+        "кратным шагу ЛОТА обоих рынков (у фьючерса он грубее, напр. 0.001 BTC против 0.000001 "
+        "на споте). false = старый режим, где каждая нога округляла сама себя — из-за этого "
+        "фьючерсная нога выходила меньше спотовой и часть позиции была не захеджирована",
+    )
+    max_leg_divergence_pct: float = Field(
+        0.5,
+        ge=0,
+        description="Допустимое расхождение объёмов ног (от запланированного, в %). Больше — "
+        "пара блокируется до ручной проверки: из-за частичных исполнений хедж мог стать кривым",
+    )
+    futures: FuturesConfig = Field(default_factory=FuturesConfig)
 
     # --- состояние: единственный источник истины — сама биржа, локальной БД нет ---
     reconcile_on_start: bool = Field(
@@ -103,6 +159,40 @@ def _warn_about_legacy_keys(raw: dict) -> None:
             f"[arbitrage-bot] внимание: секции {legacy} в config.yaml устарели и игнорируются: "
             "локальная база данных удалена, состояние восстанавливается запросом к бирже "
             "(trading.reconcile_on_start)",
+            file=sys.stderr,
+        )
+    _warn_about_unknown_keys(raw, "корень конфига", set(AppConfig.model_fields))
+    _warn_about_unknown_keys(raw.get("exchange"), "exchange", set(ExchangeConfig.model_fields))
+    _warn_about_unknown_keys(raw.get("logging"), "logging", set(LoggingConfig.model_fields))
+    _warn_about_unknown_keys(raw.get("trading"), "trading", set(TradingConfig.model_fields))
+    trading_raw = raw.get("trading")
+    if isinstance(trading_raw, dict):
+        _warn_about_unknown_keys(
+            trading_raw.get("chase_order"), "trading.chase_order", set(ChaseOrderConfig.model_fields)
+        )
+        _warn_about_unknown_keys(
+            trading_raw.get("futures"), "trading.futures", set(FuturesConfig.model_fields)
+        )
+        for index, pair in enumerate(trading_raw.get("pairs") or []):
+            _warn_about_unknown_keys(pair, f"trading.pairs[{index}]", set(TradingPairConfig.model_fields))
+
+
+def _warn_about_unknown_keys(raw: object, section: str, known: set[str]) -> None:
+    """Ловит опечатки в ключах config.yaml: pydantic их молча проигнорирует.
+
+    Актуально именно для настроек объёма/плеча: написанный не на своём месте
+    `leverage` (например, в trading, а не в trading.futures) выглядел бы работающим,
+    а плечо на самом деле осталось бы биржевым.
+    """
+    if not isinstance(raw, dict):
+        return
+    unknown = sorted(str(k) for k in raw if k not in known)
+    if unknown:
+        print(
+            f"[arbitrage-bot] внимание: в секции '{section}' конфига неизвестные ключи {unknown} — "
+            "они игнорируются. Проверьте написание: настройка, попавшая в неизвестный ключ, не "
+            "применяется (плечо задаётся как trading.futures.leverage, одинаковый объём ног — "
+            "как trading.enforce_equal_leg_volume)",
             file=sys.stderr,
         )
 

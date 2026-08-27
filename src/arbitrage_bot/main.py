@@ -18,6 +18,7 @@ from arbitrage_bot.exchange import get_exchange_gateway
 from arbitrage_bot.exchange.base import ExchangeGateway
 from arbitrage_bot.logger import get_logger, setup_logging
 from arbitrage_bot.strategy.arbitrage_engine import ArbitrageEngine
+from arbitrage_bot.strategy.futures_setup import check_pair_sizes, prepare_futures
 from arbitrage_bot.strategy.reconciliation import reconcile_with_exchange
 from arbitrage_bot.strategy.spread_monitor import SpreadMonitor
 
@@ -66,6 +67,15 @@ async def run(cfg: AppConfig) -> None:
 
         logger.info("Ожидание первых котировок по WebSocket...")
         await asyncio.sleep(_FIRST_TICKS_WAIT_SEC)  # дать вебсокетам прислать первый снапшот стакана
+
+        # Плечо/маржа фьючерсов: применяем то, что задано в конфиге, и читаем то, что
+        # на бирже по факту (дальше от этого зависит проверка маржи перед входом).
+        futures_settings = await prepare_futures(gateway, cfg)
+        engine.update_futures_settings(futures_settings)
+        console_ui.print_futures_settings(cfg, futures_settings)
+        # Сразу честно говорим, какой объём реально встанет на обе ноги при текущем
+        # position_size_usd: у фьючерса шаг лота грубее, чем у спота.
+        console_ui.print_sizing_checks(await check_pair_sizes(gateway, cfg, monitor.current_snapshot))
 
         # Единственный источник состояния — биржа: позиции, остатки и сделки за сутки
         # подтягиваются запросом при каждом запуске (см. strategy/reconciliation.py).

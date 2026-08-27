@@ -12,10 +12,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 
 from arbitrage_bot.models import (
+    FuturesSettings,
     LegSide,
     MarketType,
     OpenOrderInfo,
     OrderFill,
+    OrderSizeLimits,
     PositionInfo,
     Ticker,
     TradeRecord,
@@ -50,15 +52,39 @@ class ExchangeGateway(ABC):
     def get_last_ticker(self, symbol: str, market: MarketType) -> Ticker | None:
         """Последняя известная котировка из кэша WS (без похода в сеть)."""
 
+    async def load_markets(self) -> None:
+        """Загрузить/обновить справочник рынков (шаги лота, лимиты объёма и суммы).
+
+        Реализация по умолчанию — «данных уже достаточно» (например, тестовый шлюз,
+        который держит лимиты локально). Реальные шлюзы переопределяют её походом к бирже.
+        """
+        return
+
     @abstractmethod
     async def create_limit_order(
-        self, symbol: str, market: MarketType, side: LegSide, amount: float, price: float
+        self,
+        symbol: str,
+        market: MarketType,
+        side: LegSide,
+        amount: float,
+        price: float,
+        reduce_only: bool = False,
     ) -> str:
-        """Выставить лимитный ордер (post-only, если поддерживается биржей). Возвращает order_id."""
+        """Выставить лимитный ордер (post-only, если поддерживается биржей). Возвращает order_id.
+
+        amount — количество БАЗОВОГО актива, кратное шагу рынка (см. order_size_limits).
+        reduce_only — для фьючерсов: ордер может только уменьшить позицию, но не открыть
+        обратную (страховка от «переворота» шорта в лонг при закрытии ноги).
+        """
 
     @abstractmethod
     async def create_market_order(
-        self, symbol: str, market: MarketType, side: LegSide, amount: float
+        self,
+        symbol: str,
+        market: MarketType,
+        side: LegSide,
+        amount: float,
+        reduce_only: bool = False,
     ) -> OrderFill:
         """Выставить маркет-ордер (используется как fallback, если chase не успел исполниться)."""
 
@@ -108,9 +134,62 @@ class ExchangeGateway(ABC):
         """Округлить объём до шага лота инструмента."""
 
     @abstractmethod
-    async def min_notional(self, symbol: str, market: MarketType) -> float:
-        """Минимальный размер ордера в котируемой валюте (USDT), если задан биржей."""
-
-    @abstractmethod
     async def tick_size(self, symbol: str, market: MarketType) -> float:
         """Минимальный шаг цены инструмента (используется для отступа в chase-ордере)."""
+
+    @abstractmethod
+    async def order_size_limits(self, symbol: str, market: MarketType) -> OrderSizeLimits:
+        """Шаг лота и минимумы объёма инструмента — фундамент симметричных ног.
+
+        Обязателен к реализации на любой бирже: без знания кванта объёма невозможно
+        выставить одинаковое количество актива на споте и на фьючерсе (см. strategy/sizing.py).
+        """
+
+    async def floor_amount(self, symbol: str, market: MarketType, amount: float) -> float:
+        """Округляет объём ВНИЗ до шага лота, не бросая исключений (в отличие от ccxt).
+
+        ccxt.amount_to_precision при объёме меньше кванта кидает InvalidOrder — здесь
+        такой случай просто даёт 0.0, и вызывающий код понимает, что нога не встанет.
+        Исключение может дать только сам запрос лимитов рынка (биржа недоступна).
+        """
+        if amount <= 0:
+            return 0.0
+        limits = await self.order_size_limits(symbol, market)
+        return limits.floor(amount)
+
+    # ------------------------------------------- настройки фьючерсов (по умолчанию не применяются)
+
+    async def fetch_futures_settings(self, symbol: str) -> FuturesSettings | None:
+        """Фактические плечо/маржа/режим позиции по фьючерсному символу (запрос к бирже).
+
+        Биржа всегда что-то подставляет по умолчанию (например, Bybit — 10x), поэтому
+        без этого запроса «странные суммы» на фьючерсе невозможно ни объяснить, ни проверить.
+        Реализация по умолчанию — «биржа не даёт таких данных».
+        """
+        return None
+
+    async def apply_futures_settings(
+        self,
+        symbol: str,
+        leverage: float | None,
+        margin_mode: str | None,
+        position_mode: str | None,
+    ) -> FuturesSettings | None:
+        """Выставляет заданные в конфиге плечо/маржу/режим позиции; None — если биржа не поддерживает.
+
+        Вызывается один раз при старте. Ошибки не фатальны: например, Bybit не даёт менять
+        плечо, пока по символу есть открытая позиция, — тогда бот продолжает работать с тем,
+        что уже установлено, и обязательно сообщает об этом в логе.
+        """
+        return None
+
+    async def usable_collateral_usd(self, symbol: str, market: MarketType) -> float | None:
+        """Свободный обеспечительный остаток (USDT) для этой ноги; None, если биржа не ответила.
+
+        Нужен, чтобы не пытаться открыть фьючерсную ногу, под которую не хватит маржи:
+        иначе спот купится, а шорт не встанет — позиция останется без хеджа.
+        """
+        return None
+
+
+__all__ = ["ExchangeGateway", "TickerCallback"]

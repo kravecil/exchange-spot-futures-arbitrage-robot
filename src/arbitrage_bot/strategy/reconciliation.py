@@ -34,11 +34,13 @@ from arbitrage_bot.models import (
     LegSide,
     MarketType,
     OpenOrderInfo,
+    OrderSizeLimits,
     PositionInfo,
     PositionStatus,
     SpreadSnapshot,
     TradeRecord,
 )
+from arbitrage_bot.strategy.sizing import floor_to_step
 
 logger = get_logger("strategy.reconciliation")
 
@@ -89,6 +91,20 @@ def _utc_day_start(now: datetime) -> datetime:
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+async def _limits(
+    gateway: ExchangeGateway, symbol: str, market: MarketType, errors: list[str]
+) -> OrderSizeLimits:
+    """Шаг лота рынка для сверки; при ошибке — «шаг неизвестен» (0.0), т.к. у сверки нет права рисковать объёмом."""
+    return await _guarded(
+        gateway.order_size_limits,
+        symbol,
+        market,
+        default=OrderSizeLimits(symbol=symbol, market=market, step=0.0, min_amount=0.0, max_amount=0.0, min_notional_usd=0.0),
+        what=f"{symbol} ({market.value}): лимиты объёма",
+        errors=errors,
+    )
+
+
 def _utc_day_start_ms(now: datetime) -> int:
     return int(_utc_day_start(now).timestamp() * 1000)
 
@@ -135,6 +151,8 @@ def _adopt_position(
     pair: TradingPairConfig,
     spot_pos: PositionInfo,
     futures_pos: PositionInfo,
+    spot_qty: float,
+    futures_qty: float,
     spot_price: float,
     futures_price: float,
     entry_spread_pct: float,
@@ -142,11 +160,11 @@ def _adopt_position(
 ) -> ArbitragePosition:
     """Собирает арбитражную позицию из того, что реально лежит на бирже.
 
-    Берётся минимальная из двух ног: если на споте куплен актив, не относящийся к
-    арбитражу (больше, чем шорт фьючерса), робот его не трогает — иначе закрытие
-    "арбитражной" позиции продало бы сторонние монеты.
+    Позиция принимается по МЕНЬШЕМУ из объёмов ног и в базовом активе, а не в долларах:
+    хедж симметричен именно по количеству монет. Если на споте куплен актив, не относящийся
+    к арбитражу (больше, чем шорт фьючерса), робот его не трогает — иначе закрытие
+    «арбитражной» позиции продало бы сторонние монеты.
     """
-    notional_usd = min(spot_pos.amount * spot_price, futures_pos.amount * futures_price)
     return ArbitragePosition(
         id=None,
         pair_name=pair.symbol,
@@ -154,24 +172,28 @@ def _adopt_position(
             market=MarketType.SPOT,
             symbol=pair.spot_symbol,
             side=spot_pos.side,
-            target_usd=notional_usd,
-            filled_amount=notional_usd / spot_price,
+            target_usd=spot_qty * spot_price,
+            filled_amount=spot_qty,
             avg_price=spot_price,
+            target_amount=spot_qty,
             done=True,
         ),
         futures_leg=Leg(
             market=MarketType.FUTURES,
             symbol=pair.futures_symbol,
             side=futures_pos.side,
-            target_usd=notional_usd,
-            filled_amount=notional_usd / futures_price,
+            target_usd=futures_qty * futures_price,
+            filled_amount=futures_qty,
             avg_price=futures_price,
+            target_amount=futures_qty,
             done=True,
         ),
         entry_spread_pct=entry_spread_pct,
         status=PositionStatus.OPEN,
         opened_at=opened_at,
         recovered=True,
+        planned_qty=min(spot_qty, futures_qty),
+        leg_divergence=abs(spot_pos.amount - futures_pos.amount),
     )
 
 
@@ -269,15 +291,55 @@ async def _inspect_pair(
             entry_spread = (futures_price - spot_price) / spot_price * 100
         else:
             entry_spread = snapshot.spread_pct if snapshot is not None else 0.0
-        state.position = _adopt_position(
-            pair=pair,
-            spot_pos=spot_pos,
-            futures_pos=futures_pos,
-            spot_price=spot_price,
-            futures_price=futures_price,
-            entry_spread_pct=entry_spread,
-            opened_at=last_spot_trade or last_futures_trade or day_start,
+        # Позиция принимается по меньшему ОБЪЁМУ ног (не по меньшей сумме) и округляется до
+        # кванта САМОГО ГРУБОГО из двух рынков: только такой объём можно выставить и на споте,
+        # и на фьючерсе, то есть ровно его и закрыть. Хвост, не влезший в квант, остаётся на
+        # бирже — бот его не трогает, но сколько именно остаётся — пишет отдельно.
+        common_qty = min(spot_pos.amount, futures_pos.amount)
+        spot_limits = await _limits(gateway, pair.spot_symbol, MarketType.SPOT, errors)
+        futures_limits = await _limits(gateway, pair.futures_symbol, MarketType.FUTURES, errors)
+        coarsest_step = max(spot_limits.step, futures_limits.step)
+        # Если шаг неизвестен (биржа не ответила) — оставляем как есть: лучше принять
+        # позицию целиком, чем не принять вовсе; объём всё равно проверит биржа.
+        pair_qty = floor_to_step(common_qty, coarsest_step) if coarsest_step > 0 else common_qty
+        spot_qty = floor_to_step(pair_qty, spot_limits.step) if spot_limits.step > 0 else pair_qty
+        futures_qty = (
+            floor_to_step(pair_qty, futures_limits.step) if futures_limits.step > 0 else pair_qty
         )
+        if spot_qty <= 0 or futures_qty <= 0:
+            state.notes.append(
+                f"объём ног {common_qty:.8f} меньше кванта лота одного из рынков — "
+                "позиция НЕ подхвачена: закройте её вручную на бирже"
+            )
+        else:
+            state.position = _adopt_position(
+                pair=pair,
+                spot_pos=spot_pos,
+                futures_pos=futures_pos,
+                spot_qty=spot_qty,
+                futures_qty=futures_qty,
+                spot_price=spot_price,
+                futures_price=futures_price,
+                entry_spread_pct=entry_spread,
+                opened_at=last_spot_trade or last_futures_trade or day_start,
+            )
+            state.notes.append(
+                f"позиция принята единым объёмом {spot_qty:.8f} (квант {coarsest_step:g})"
+            )
+        if spot_qty != futures_qty:  # бывает, если шаги не кратны друг другу
+            state.notes.append(
+                f"подхваченные ноги не равны: спот {spot_qty:.8f} против фьючерса "
+                f"{futures_qty:.8f} (на бирже {spot_pos.amount:.8f} / {futures_pos.amount:.8f}) "
+                "— хедж частичный, разницу закрывать вручную"
+            )
+        spot_extra = spot_pos.amount - spot_qty
+        futures_extra = futures_pos.amount - futures_qty
+        if spot_extra > 0 or futures_extra > 0:
+            state.notes.append(
+                f"без хеджа на бирже остаётся: спот {max(spot_extra, 0.0):.8f}, "
+                f"фьючерс {max(futures_extra, 0.0):.8f} — этот объём меньше кванта лота "
+                "или относится не к этой сделке, бот его не трогает"
+            )
         if spot_pos.side != LegSide.BUY or futures_pos.side != LegSide.SELL:
             state.notes.append(
                 "стороны на бирже не совпадают с направлением стратегии "
