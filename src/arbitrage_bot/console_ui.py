@@ -9,7 +9,8 @@ from rich.panel import Panel
 from rich.table import Table
 
 from arbitrage_bot.config import AppConfig
-from arbitrage_bot.models import ArbitragePosition, SpreadSnapshot
+from arbitrage_bot.models import ArbitragePosition, SessionStats, SpreadSnapshot
+from arbitrage_bot.strategy.reconciliation import ReconciliationReport
 
 console = Console()
 
@@ -17,6 +18,11 @@ console = Console()
 def print_banner(cfg: AppConfig) -> None:
     mode = "🟢 РЕАЛЬНАЯ ТОРГОВЛЯ" if cfg.is_real_trading() else "🧪 ТЕСТОВЫЙ РЕЖИМ"
     pairs = ", ".join(p.symbol for p in cfg.trading.pairs)
+    state_source = (
+        "подтягивается с биржи при старте (локальной БД нет)"
+        if cfg.trading.reconcile_on_start
+        else "только память процесса (сверка с биржей отключена)"
+    )
     body = (
         f"[bold]Биржа:[/bold] {cfg.exchange.name} ({'testnet' if cfg.exchange.testnet else 'mainnet'})\n"
         f"[bold]Режим:[/bold] {mode}\n"
@@ -25,7 +31,8 @@ def print_banner(cfg: AppConfig) -> None:
         f"[bold]Порог выхода:[/bold] {cfg.trading.exit_threshold_pct:.2f}%\n"
         f"[bold]Размер позиции:[/bold] ${cfg.trading.position_size_usd:.2f}  "
         f"[bold]Лимит капитала/сутки:[/bold] ${cfg.trading.daily_capital_limit_usd:.2f}\n"
-        f"[bold]Проверка спреда:[/bold] каждые {cfg.trading.spread_check_interval_sec}с"
+        f"[bold]Проверка спреда:[/bold] каждые {cfg.trading.spread_check_interval_sec}с\n"
+        f"[bold]Состояние:[/bold] {state_source}"
     )
     console.print(Panel(body, title="⚡ Биржевой арбитраж: спот → фьючерс", border_style="cyan"))
 
@@ -90,3 +97,131 @@ def print_daily_limit_skip(pair_name: str, used: float, limit: float) -> None:
 
 def print_error(message: str) -> None:
     console.print(f"[bold red]✗ {message}[/bold red]")
+
+
+def print_blocked_pair(pair_name: str, reason: str) -> None:
+    """Пара заблокирована после сверки с биржей: найдена нога без хеджа."""
+    console.print(
+        f"[red]⛔ {pair_name}: вход запрещён — {reason}[/red]\n"
+        "   [dim]устраните расхождение на бирже вручную и перезапустите бота "
+        "(или выключите trading.block_unhedged_legs)[/dim]"
+    )
+
+
+def print_reconciliation(report: ReconciliationReport) -> None:
+    """Что ответила биржа на стартовый запрос состояния (это замена чтения SQLite)."""
+    if report.skipped:
+        console.print(
+            "[yellow]Сверка с биржей отключена (trading.reconcile_on_start=false): "
+            "бот стартует с пустым состоянием[/yellow]"
+        )
+        return
+
+    table = Table(title="🔍 Сверка состояния с биржей (локальная БД не используется)", show_lines=False)
+    table.add_column("Пара")
+    table.add_column("Спот", justify="right")
+    table.add_column("Фьючерс", justify="right")
+    table.add_column("Решение")
+    for state in report.pairs:
+        if state.position is not None:
+            decision = "[bold cyan]позиция подхвачена[/bold cyan]"
+        elif state.blocked_reason is not None:
+            decision = "[bold red]вход заблокирован[/bold red]"
+        else:
+            decision = "[dim]чисто[/dim]"
+        table.add_row(
+            state.pair.symbol,
+            f"${state.spot_notional_usd:,.2f}",
+            f"${state.futures_notional_usd:,.2f}",
+            decision,
+        )
+    console.print(table)
+
+    lines = [
+        (
+            f"[bold]Капитал, уже задействованный сегодня (по сделкам на бирже):[/bold] "
+            f"${report.daily_usage_usd:.2f}"
+        ),
+        (
+            f"[bold]Подхвачено позиций:[/bold] {len(report.recovered_positions)}   "
+            f"[bold]Заблокировано пар:[/bold] {len(report.blocked_pairs)}"
+        ),
+    ]
+    if report.stale_orders:
+        cancelled = (
+            f" (отменено: {report.cancelled_orders})"
+            if report.cancelled_orders
+            else " — не отменялись: trading.cancel_stale_orders_on_start=false"
+        )
+        lines.append(f"[bold]Активных ордеров по символам пар:[/bold] {len(report.stale_orders)}{cancelled}")
+    for state in report.pairs:
+        for note in ([state.blocked_reason] if state.blocked_reason else []) + state.notes:
+            lines.append(f"[yellow]• {state.pair.symbol}: {note}[/yellow]")
+    for error in report.errors:
+        lines.append(f"[red]• {error}[/red]")
+    console.print(Panel("\n".join(lines), title="Итог сверки", border_style="cyan"))
+
+
+def print_session_stats(stats: SessionStats) -> None:
+    """Подробная статистика запуска при остановке (Ctrl+C)."""
+    duration_sec = int((stats.stopped_at - stats.started_at).total_seconds())
+    pnl_total = sum(p.pnl_usd or 0.0 for p in stats.closed_positions)
+    avg_pnl = pnl_total / len(stats.closed_positions) if stats.closed_positions else 0.0
+    style = "bold green" if pnl_total >= 0 else "bold red"
+
+    lines = [
+        (
+            f"[bold]Время работы:[/bold] {duration_sec // 3600}ч {(duration_sec % 3600) // 60}м "
+            f"{duration_sec % 60}с "
+            f"({stats.started_at:%Y-%m-%d %H:%M:%S} → {stats.stopped_at:%H:%M:%S} UTC)"
+        ),
+        f"[bold]Проверок спреда:[/bold] {stats.trading_ticks}",
+        (
+            f"[bold]Подхвачено с биржи при старте:[/bold] {stats.recovered_at_start}   "
+            f"[bold]Открыто/закрыто за запуск:[/bold] "
+            f"{len(stats.open_positions)}/{len(stats.closed_positions)}"
+        ),
+        f"[{style}]Суммарный PnL: ${pnl_total:+.4f} | в среднем на сделку: ${avg_pnl:+.4f}[/]",
+    ]
+    for day, used in sorted(stats.daily_usage_usd.items()):
+        lines.append(f"[bold]Капитал за {day} (UTC):[/bold] ${used:.2f}")
+    for pair_name, reason in stats.blocked_pairs.items():
+        lines.append(f"[yellow]⚠ {pair_name}: {reason}[/yellow]")
+    console.print(
+        Panel("\n".join(lines), title="📊 Итоги запуска", border_style="cyan", expand=False)
+    )
+
+    if stats.closed_positions:
+        table = Table(title="Закрытые позиции за этот запуск")
+        table.add_column("Пара")
+        table.add_column("Вход", justify="right")
+        table.add_column("Выход", justify="right")
+        table.add_column("Держали", justify="right")
+        table.add_column("PnL", justify="right")
+        table.add_column("Источник")
+        for pos in stats.closed_positions:
+            held = int(((pos.closed_at or datetime.now(UTC)) - pos.opened_at).total_seconds())
+            table.add_row(
+                pos.pair_name,
+                f"{pos.entry_spread_pct:+.3f}%",
+                f"{(pos.exit_spread_pct or 0.0):+.3f}%",
+                f"{held // 60}м {held % 60}с",
+                f"[{'green' if (pos.pnl_usd or 0) >= 0 else 'red'}]${(pos.pnl_usd or 0.0):+.4f}[/]",
+                "сверка с биржей" if pos.recovered else "этот запуск",
+            )
+        console.print(table)
+
+    if stats.open_positions:
+        table = Table(title="Осталось открытым (бот ничего не хранит — при следующем старте найдёт на бирже)")
+        table.add_column("Пара")
+        table.add_column("Спот", justify="right")
+        table.add_column("Фьючерс", justify="right")
+        table.add_column("Спред входа", justify="right")
+        for pos in stats.open_positions:
+            table.add_row(
+                pos.pair_name,
+                f"{pos.spot_leg.filled_amount:.6f} @ {pos.spot_leg.avg_price:.4f}",
+                f"{pos.futures_leg.filled_amount:.6f} @ {pos.futures_leg.avg_price:.4f}",
+                f"{pos.entry_spread_pct:+.3f}%",
+            )
+        console.print(table)

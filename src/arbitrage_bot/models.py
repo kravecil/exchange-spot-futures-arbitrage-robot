@@ -90,8 +90,52 @@ class Leg:
 
 
 @dataclass(slots=True)
+class PositionInfo:
+    """Реальная позиция по инструменту, запрошенная у биржи (а не из локального кэша).
+
+    Для спота отдельной сущности «позиция» нет — под ней понимается остаток
+    базового актива на балансе (сторона всегда BUY, средняя цена входа = 0.0,
+    т.к. баланс её не содержит — она восстанавливается из истории сделок).
+    """
+
+    symbol: str
+    market: MarketType
+    side: LegSide
+    amount: float          # объём в базовой валюте, всегда > 0
+    entry_price: float     # средняя цена входа, 0.0 если биржа её не отдаёт
+    notional_usd: float    # стоимость в валюте котировки, 0.0 если неизвестно
+
+
+@dataclass(slots=True)
+class OpenOrderInfo:
+    """Активный (неисполненный) ордер, найденный на бирже при стартовой сверке."""
+
+    symbol: str
+    market: MarketType
+    order_id: str
+    side: LegSide
+    amount: float
+    filled: float
+
+
+@dataclass(slots=True)
+class TradeRecord:
+    """Одна сделка из приватной истории исполнений биржи (нужна для сверки при запуске)."""
+
+    trade_id: str
+    symbol: str
+    market: MarketType
+    side: LegSide
+    amount: float
+    price: float
+    cost_usd: float
+    fee_usd: float
+    timestamp: datetime
+
+
+@dataclass(slots=True)
 class ArbitragePosition:
-    """Открытая (или уже закрытая) арбитражная позиция по одной паре."""
+    """Арбитражная позиция по одной паре (живёт только в памяти процесса)."""
 
     id: int | None
     pair_name: str
@@ -103,3 +147,19 @@ class ArbitragePosition:
     closed_at: datetime | None = None
     exit_spread_pct: float | None = None
     pnl_usd: float | None = None
+    recovered: bool = False   # позиция подхвачена с биржи при запуске, а не открыта этим запуском
+
+
+@dataclass(slots=True)
+class SessionStats:
+    """Итоги текущего запуска. Выводятся при остановке (Ctrl+C) — это замена истории в БД."""
+
+    started_at: datetime
+    stopped_at: datetime
+    recovered_at_start: int
+    closed_positions: list[ArbitragePosition]
+    open_positions: list[ArbitragePosition]
+    blocked_pairs: dict[str, str]          # pair_name -> причина блокировки
+    daily_usage_usd: dict[str, float]       # YYYY-MM-DD (UTC) -> задействовано капитала
+    trading_ticks: int = 0                  # сколько раз пересчитывали спред
+

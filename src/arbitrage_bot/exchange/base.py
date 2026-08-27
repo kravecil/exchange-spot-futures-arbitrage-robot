@@ -11,7 +11,15 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 
-from arbitrage_bot.models import LegSide, MarketType, OrderFill, Ticker
+from arbitrage_bot.models import (
+    LegSide,
+    MarketType,
+    OpenOrderInfo,
+    OrderFill,
+    PositionInfo,
+    Ticker,
+    TradeRecord,
+)
 
 TickerCallback = Callable[[Ticker], Awaitable[None]]
 
@@ -67,6 +75,29 @@ class ExchangeGateway(ABC):
         side передаётся явно (а не берётся из ответа биржи), т.к. некоторые биржи
         (в т.ч. Bybit) не всегда возвращают поле side в ответе на market/limit ордер.
         """
+
+    @abstractmethod
+    async def fetch_position(self, symbol: str, market: MarketType) -> PositionInfo | None:
+        """Реальная позиция по инструменту так, как её видит биржа (REST, приватный запрос).
+
+        Это единственный источник истины о состоянии робота: никакая локальная база
+        не хранится, поэтому после рестарта позиции восстанавливаются отсюда.
+        Возвращает None, если позиции нет.
+        """
+
+    @abstractmethod
+    async def fetch_open_orders(self, symbol: str, market: MarketType) -> list[OpenOrderInfo]:
+        """Список активных (неисполненных) ордеров по инструменту.
+
+        Нужен, чтобы обнаружить «осиротевшие» chase-ордеры, оставшиеся после падения
+        прошлого процесса, и по настройке конфига отменить их при старте.
+        """
+
+    @abstractmethod
+    async def fetch_my_trades(
+        self, symbol: str, market: MarketType, since_ms: int | None = None
+    ) -> list[TradeRecord]:
+        """Приватная история исполнений по инструменту (для средней цены входа и суточного лимита)."""
 
     @abstractmethod
     async def price_to_precision(self, symbol: str, market: MarketType, price: float) -> float:

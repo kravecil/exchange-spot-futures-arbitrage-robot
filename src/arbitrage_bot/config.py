@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -58,6 +59,23 @@ class TradingConfig(BaseModel):
     maker_fee_pct: float = Field(0.02, ge=0, description="Комиссия мейкера в % (для лимитных ордеров)")
     chase_order: ChaseOrderConfig = Field(default_factory=ChaseOrderConfig)
 
+    # --- состояние: единственный источник истины — сама биржа, локальной БД нет ---
+    reconcile_on_start: bool = Field(
+        True,
+        description="При запуске опросить биржу (позиции, сделки за сутки, активные ордера) "
+        "и восстановить состояние в памяти вместо чтения локальной базы",
+    )
+    block_unhedged_legs: bool = Field(
+        True,
+        description="Если найдена «голая» нога (спот без шорта фьючерса или наоборот) — "
+        "не открывать новые позиции по паре, пока расхождение не устранено вручную",
+    )
+    cancel_stale_orders_on_start: bool = Field(
+        False,
+        description="Отменять активные ордера по рабочим символам пар при запуске. "
+        "По умолчанию false: ордер мог быть выставлен вручную или другим ботом на аккаунте",
+    )
+
     @field_validator("pairs")
     @classmethod
     def _at_least_one_pair(cls, v: list[TradingPairConfig]) -> list[TradingPairConfig]:
@@ -72,15 +90,27 @@ class LoggingConfig(BaseModel):
     file_path: str = "logs/arbitrage.log"
 
 
-class DatabaseConfig(BaseModel):
-    path: str = "arbitrage.db"
+def _warn_about_legacy_keys(raw: dict) -> None:
+    """Предупреждает, если в config.yaml осталась секция, которую код больше не читает.
+
+    Pydantic молча игнорирует неизвестные поля, поэтому без этого предупреждения
+    удалённая секция database выглядела бы так, будто она ещё на что-то влияет:
+    состояние позиций больше не хранится в SQLite — оно подтягивается с биржи.
+    """
+    legacy = [key for key in ("database", "db", "sqlite") if key in raw]
+    if legacy:
+        print(
+            f"[arbitrage-bot] внимание: секции {legacy} в config.yaml устарели и игнорируются: "
+            "локальная база данных удалена, состояние восстанавливается запросом к бирже "
+            "(trading.reconcile_on_start)",
+            file=sys.stderr,
+        )
 
 
 class AppConfig(BaseModel):
     exchange: ExchangeConfig = Field(default_factory=ExchangeConfig)
     trading: TradingConfig
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
-    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
 
     # Заполняются из переменных окружения, не из yaml
     api_key: str = ""
@@ -126,6 +156,7 @@ def load_config(path: str | Path = "config.yaml", env_path: str | Path = ".env")
     with config_file.open("r", encoding="utf-8") as f:
         raw: dict = yaml.safe_load(f) or {}
 
+    _warn_about_legacy_keys(raw)
     config = AppConfig.model_validate(raw)
 
     key, secret = _load_api_credentials(config.exchange.name, config.exchange.testnet)

@@ -1,4 +1,5 @@
-"""Точка входа: собирает конфиг, БД, логирование, шлюз биржи и запускает торговый цикл.
+"""Точка входа: собирает конфиг, логирование и шлюз биржи, сверяет состояние с биржей
+и запускает торговый цикл. Локальной базы нет — состояние живёт в памяти процесса.
 
 Запуск:  uv run arbitrage-bot
      или: uv run python -m arbitrage_bot.main
@@ -13,14 +14,18 @@ import ccxt
 
 from arbitrage_bot import console_ui
 from arbitrage_bot.config import AppConfig, load_config
-from arbitrage_bot.db import Database
 from arbitrage_bot.exchange import get_exchange_gateway
 from arbitrage_bot.exchange.base import ExchangeGateway
 from arbitrage_bot.logger import get_logger, setup_logging
 from arbitrage_bot.strategy.arbitrage_engine import ArbitrageEngine
+from arbitrage_bot.strategy.reconciliation import reconcile_with_exchange
 from arbitrage_bot.strategy.spread_monitor import SpreadMonitor
 
 logger = get_logger("main")
+
+#: Сколько секунд ждём первые стаканы по WebSocket перед сверкой с биржей: текущие цены
+#: нужны, чтобы корректно оценить спред входа у позиций, подхваченных с биржи.
+_FIRST_TICKS_WAIT_SEC = 2.0
 
 
 async def _print_loop(monitor: SpreadMonitor, cfg: AppConfig) -> None:
@@ -36,7 +41,7 @@ async def run(cfg: AppConfig) -> None:
     setup_logging(cfg.logging)
     console_ui.print_banner(cfg)
 
-    db = Database(cfg.database.path)
+    engine: ArbitrageEngine | None = None  # состояние — только в памяти, никакой локальной БД
     gateway: ExchangeGateway = get_exchange_gateway(cfg)
 
     try:
@@ -57,11 +62,16 @@ async def run(cfg: AppConfig) -> None:
         monitor = SpreadMonitor(gateway, cfg.trading.pairs, cfg.trading.spread_check_interval_sec)
         await monitor.start_feeds()
 
-        engine = ArbitrageEngine(gateway, db, cfg.trading)
-        await engine.restore_open_positions()
+        engine = ArbitrageEngine(gateway, cfg.trading)
 
         logger.info("Ожидание первых котировок по WebSocket...")
-        await asyncio.sleep(2.0)  # дать вебсокетам время прислать первый снапшот стакана
+        await asyncio.sleep(_FIRST_TICKS_WAIT_SEC)  # дать вебсокетам прислать первый снапшот стакана
+
+        # Единственный источник состояния — биржа: позиции, остатки и сделки за сутки
+        # подтягиваются запросом при каждом запуске (см. strategy/reconciliation.py).
+        report = await reconcile_with_exchange(gateway, cfg, monitor.current_snapshot)
+        engine.apply_reconciliation(report)
+        console_ui.print_reconciliation(report)
 
         stop_event = asyncio.Event()
 
@@ -92,6 +102,8 @@ async def run(cfg: AppConfig) -> None:
                 pass
     finally:
         await gateway.close()
+        if engine is not None:
+            console_ui.print_session_stats(engine.session_stats())
         console_ui.console.print("[bold cyan]Бот остановлен.[/bold cyan]")
 
 

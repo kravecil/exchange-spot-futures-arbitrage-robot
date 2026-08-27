@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from datetime import UTC, datetime
 
 import ccxt.async_support as ccxt_async
 import websockets
@@ -17,7 +18,15 @@ from websockets.asyncio.client import ClientConnection
 
 from arbitrage_bot.exchange.base import ExchangeGateway, TickerCallback
 from arbitrage_bot.logger import get_logger
-from arbitrage_bot.models import LegSide, MarketType, OrderFill, Ticker
+from arbitrage_bot.models import (
+    LegSide,
+    MarketType,
+    OpenOrderInfo,
+    OrderFill,
+    PositionInfo,
+    Ticker,
+    TradeRecord,
+)
 
 logger = get_logger("exchange.bybit")
 
@@ -240,6 +249,128 @@ class BybitGateway(ExchangeGateway):
             amount=filled,
             fee=fee_cost,
             fee_currency=fee_currency,
+        )
+
+    # ------------------------------------------- состояние аккаунта (REST, для сверки при старте)
+
+    _TRADES_PAGE_SIZE = 500
+    _TRADES_MAX_PAGES = 10
+
+    async def fetch_position(self, symbol: str, market: MarketType) -> PositionInfo | None:
+        unified = self._unified_symbol(symbol, market)
+        if market == MarketType.FUTURES:
+            return await self._fetch_deriv_position(unified)
+        return await self._fetch_spot_holding(unified)
+
+    async def _fetch_deriv_position(self, unified_symbol: str) -> PositionInfo | None:
+        """Бессрочный фьючерс: биржа отдаёт и объём, и среднюю цену входа."""
+        positions = await self._rest.fetch_positions([unified_symbol])
+        for p in positions or []:
+            contracts = float(p.get("contracts") or 0.0)
+            if contracts <= 0:
+                continue
+            contract_size = float(p.get("contractSize") or 1.0)
+            amount = contracts * contract_size
+            entry_price = float(p.get("entryPrice") or 0.0)
+            notional = float(p.get("notional") or 0.0)
+            raw_side = str(p.get("side") or "").lower()
+            # Bybit в режиме one-way может не отдавать side — тогда знак выводим из объёма
+            side = LegSide.SELL if raw_side == "short" else LegSide.BUY
+            return PositionInfo(
+                symbol=unified_symbol,
+                market=MarketType.FUTURES,
+                side=side,
+                amount=amount,
+                entry_price=entry_price,
+                notional_usd=notional if notional > 0 else amount * entry_price,
+            )
+        return None
+
+    async def _fetch_spot_holding(self, unified_symbol: str) -> PositionInfo | None:
+        """Спот: позиции как отдельной сущности нет — это остаток базового актива на балансе."""
+        market_info = self._rest.markets.get(unified_symbol) or {}
+        base = str(market_info.get("base") or "")
+        if not base:
+            return None
+        balance = await self._rest.fetch_balance()
+        asset = balance.get(base) or {}
+        total = float(asset.get("total") or 0.0)
+        if total <= 0:
+            return None
+        return PositionInfo(
+            symbol=unified_symbol,
+            market=MarketType.SPOT,
+            side=LegSide.BUY,
+            amount=total,
+            entry_price=0.0,  # цену входа отдаёт только история сделок — см. fetch_my_trades
+            notional_usd=0.0,
+        )
+
+    async def fetch_open_orders(self, symbol: str, market: MarketType) -> list[OpenOrderInfo]:
+        unified = self._unified_symbol(symbol, market)
+        raw_orders = await self._rest.fetch_open_orders(unified)
+        result: list[OpenOrderInfo] = []
+        for o in raw_orders or []:
+            raw_side = str(o.get("side") or "").lower()
+            result.append(
+                OpenOrderInfo(
+                    symbol=unified,
+                    market=market,
+                    order_id=str(o["id"]),
+                    side=LegSide(raw_side) if raw_side in ("buy", "sell") else LegSide.BUY,
+                    amount=float(o.get("amount") or 0.0),
+                    filled=float(o.get("filled") or 0.0),
+                )
+            )
+        return result
+
+    async def fetch_my_trades(
+        self, symbol: str, market: MarketType, since_ms: int | None = None
+    ) -> list[TradeRecord]:
+        """История исполнений с постраничной подгрузкой (Bybit отдаёт не больше страницы за запрос)."""
+        unified = self._unified_symbol(symbol, market)
+        records: list[TradeRecord] = []
+        since = since_ms
+        for _ in range(self._TRADES_MAX_PAGES):
+            batch = await self._rest.fetch_my_trades(unified, since, self._TRADES_PAGE_SIZE)
+            if not batch:
+                break
+            page = sorted(
+                (self._trade_to_record(unified, market, t) for t in batch),
+                key=lambda r: r.timestamp,
+            )
+            records.extend(page)
+            newest_ms = int(page[-1].timestamp.timestamp() * 1000)
+            if len(batch) < self._TRADES_PAGE_SIZE or newest_ms <= (since or 0):
+                break
+            since = newest_ms + 1
+        return records
+
+    @staticmethod
+    def _trade_to_record(unified_symbol: str, market: MarketType, t: dict) -> TradeRecord:
+        amount = float(t.get("amount") or 0.0)
+        price = float(t.get("price") or 0.0)
+        cost = t.get("cost")
+        fee = t.get("fee") or {}
+        fee_usd = float(fee.get("cost") or 0.0)
+        if fee_usd == 0.0:
+            fee_usd = sum(float(f.get("cost") or 0.0) for f in (t.get("fees") or []))
+        raw_side = str(t.get("side") or "").lower()
+        ts_ms = t.get("timestamp")
+        return TradeRecord(
+            trade_id=str(t.get("id") or ""),
+            symbol=unified_symbol,
+            market=market,
+            side=LegSide(raw_side) if raw_side in ("buy", "sell") else LegSide.BUY,
+            amount=amount,
+            price=price,
+            cost_usd=float(cost) if cost else amount * price,
+            fee_usd=fee_usd,
+            timestamp=(
+                datetime.fromtimestamp(int(ts_ms) / 1000, UTC)
+                if ts_ms
+                else datetime.now(UTC)
+            ),
         )
 
     # --------------------------------------------------------------- precision helpers
